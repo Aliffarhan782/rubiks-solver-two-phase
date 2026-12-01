@@ -1,8 +1,10 @@
-// Rubik's Cube solver — two-phase search with exact phase-2 refinement.
-// Reads MAKEFUN_INPUT_DIR/<id>/cube.txt (54 facelets, Kociemba order),
-// writes MAKEFUN_OUTPUT_DIR/<id>/solution.txt (space-separated moves).
-// Deterministic: all budgets are node counts, never clocks, so the two
-// grading runs produce byte-identical output. Node 22, stdlib only.
+// Rubik's Cube solver v4 — three-axis two-phase with persistent
+// per-variant improvement. Phase 1 is enumerated on all three axes
+// (the cube conjugated by whole-cube rotations so the F/B and R/L
+// axes take the privileged role) and on the inverted cube; phase 2
+// finishes inside the quarter-turn-restricted group. All budgets
+// count search nodes, never clocks, so repeated runs are
+// byte-identical.
 // Two-phase Rubik's Cube solver, written from scratch for
 // rubiks-cube-solver-01-run-20261129. Cubie model and move tables are the
 // task's own definitions (kit generator/subject/cube.mjs, cubejs-derived);
@@ -444,102 +446,275 @@ function buildVariants(facelets) {
 
 const moveName = (m) => 'URFDLB'[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
-
-const T3 = initTables();
-const { pruneST, pruneSF, pruneTF, pruneCS, pruneES } = T3;
-
-
-
-// Improve `best` for one variant within budget {left}. Rounds of
-// increasing phase-1 cap; attempts after each round on fresh candidates.
-function improveVariant(cubie, best, budget) {
-  const tw0 = twistCoord(cubie.co), fl0 = flipCoord(cubie.eo), sl0 = sliceCoord(cubie.ep);
-  const h1 = Math.max(pruneST[sl0 * 2187 + tw0], pruneSF[sl0 * 2048 + fl0], pruneTF[tw0 * 2048 + fl0]);
-  let bestLocal = best;
-  const capBound = () => (bestLocal ? bestLocal.length - 1 : 21);
-  const d1max = Math.min(20 - 6, h1 + 7, 13);
-  const cands = new Map();
-  const attempted = new Set();
-  const stack = [];
-  const dfs = (tw, fl, sl, depth, lastFace) => {
-    if (budget.left <= 0) return;
-    budget.left--;
-    const h = Math.max(pruneST[sl * 2187 + tw], pruneSF[sl * 2048 + fl], pruneTF[tw * 2048 + fl]);
-    if (h > depth) return;
-    if (h === 0) {
-      const d1 = stack.length;
-      let q = cubie;
-      for (const m of stack) q = applyMove(q, m);
-      const corn = cornCoord(q.cp), edge = edgeCoord(q.ep), sp = slicePermCoord(q.ep);
-      const key = (corn * 40320 + edge) * 24 + sp;
-      if (!cands.has(key)) {
-        const bv = backLookup(corn, edge, sp);
-        const h0 = Math.max(pruneCS[corn * 24 + sp], pruneES[edge * 24 + sp], bv >= 0 ? bv : 8);
-        const bound = d1 + h0 - (d1 > 0 ? 1 : 0);
-        if (bound <= capBound()) cands.set(key, { bound, d1, stack: stack.slice(), corn, edge, sp, key });
-      }
-      if (depth === 0) return;
-    }
-    if (depth === 0) return;
-    for (let m = 0; m < 18; m++) {
-      const f = (m / 3) | 0;
-      if (f === lastFace) continue;
-      if (lastFace >= 0 && f === (lastFace + 3) % 6 && f < lastFace) continue;
-      stack.push(m);
-      dfs(T3.twistMove[tw * 18 + m], T3.flipMove[fl * 18 + m], T3.sliceMove[sl * 18 + m], depth - 1, f);
-      stack.pop();
-      if (budget.left <= 0) return;
-    }
-  };
-  for (let cap = h1; cap <= d1max; cap++) {
-    if (budget.left <= 0) break;
-    dfs(tw0, fl0, sl0, cap, -1);
-    const fresh = [...cands.values()].filter((c) => !attempted.has(c.key))
-      .sort((a, b) => a.bound - b.bound || a.d1 - b.d1);
-    let tries = 0;
-    for (const c of fresh) {
-      if (budget.left <= 0 || tries >= 400) break;
-      if (bestLocal && c.bound >= bestLocal.length) break;
-      attempted.add(c.key);
-      tries++;
-      const limit = (bestLocal ? bestLocal.length - 1 : 21) - c.d1 + (c.d1 > 0 ? 1 : 0);
-      if (limit < 0) continue;
-      const sub = { left: Math.min(250000, budget.left) };
-      const p2 = phase2From(c.corn, c.edge, c.sp, limit, sub);
-      budget.left -= Math.min(250000, budget.left) - sub.left;
-      if (p2) {
-        const merged = mergeSeq(c.stack, p2);
-        if (!bestLocal || merged.length < bestLocal.length) bestLocal = merged;
-      }
+// Solve one cube. Budgets count DFS nodes, never time, so two runs of
+// the program produce byte-identical output.
+function solveCube(facelets, nodeBudget = 3000000) {
+  initTables();
+  const variants = buildVariants(facelets);
+  let best = null, bestLen = 99;
+  for (const v of variants) {
+    const sol = searchTarget(v.cubie, 22, { left: 1600000 });
+    if (sol) {
+      const u = v.unmap(sol);
+      if (u.length < bestLen) { best = u; bestLen = u.length; }
     }
   }
-  return bestLocal;
+  if (!best) {
+    const sol = searchTarget(variants[0].cubie, 26, { left: 3000000 });
+    if (sol) { best = variants[0].unmap(sol); bestLen = best.length; }
+  }
+  if (!best) return null;
+  let spent = 0;
+  for (let t = bestLen - 1; t >= 13; t--) {
+    let improved = false;
+    for (const v of variants) {
+      if (spent >= nodeBudget) break;
+      const call = { left: 2200000 };
+      const sol = searchTarget(v.cubie, t, call, 6);
+      spent += 2200000 - call.left;
+      if (sol) {
+        const u = v.unmap(sol);
+        if (u.length < bestLen) { best = u; bestLen = u.length; improved = true; }
+        break;
+      }
+    }
+    if (!improved) break;
+  }
+  return best;
 }
 
-// setBudget: {left} shared across all cubes of the set.
-// cubesLeft: how many cubes (including this one) still need solving.
-function solveCube3(facelets, setBudget, cubesLeft = 1) {
-  const plain = fromFacelets(facelets);
-  const inv = invertCube(plain);
-  // per-cube soft cap: an even share of what remains, at least 5M,
-  // at most 22M nodes
-  const share = Math.max(4000000, Math.min(12000000, Math.floor(setBudget.left / Math.max(1, cubesLeft))));
+// ---------- three-axis layer ----------
+
+initTables();
+const { pruneST, pruneSF, pruneTF, pruneCS, pruneES } = T;
+
+// ---- whole-cube rotations on facelet strings ----
+// Facelet metadata from solver.mjs's own CF/EF layout (redeclared here
+// to keep this module self-contained in behaviour, not in tables).
+const FACE_LETTERS = 'URFDLB';
+
+// meta[i] = { pos: position key (sorted letters), dir: direction letter }
+const meta = new Array(54);
+const invMap = new Map(); // pos|dir -> facelet index
+for (let p = 0; p < 8; p++) {
+  const key = [...CC[p]].sort().join('');
+  for (let n = 0; n < 3; n++) {
+    meta[CF[p][n]] = { pos: key, dir: CC[p][n] };
+    invMap.set(key + '|' + CC[p][n], CF[p][n]);
+  }
+}
+for (let p = 0; p < 12; p++) {
+  const key = [...EC[p]].sort().join('');
+  for (let n = 0; n < 2; n++) {
+    meta[EF[p][n]] = { pos: key, dir: EC[p][n] };
+    invMap.set(key + '|' + EC[p][n], EF[p][n]);
+  }
+}
+for (let f = 0; f < 6; f++) {
+  const i = 9 * f + 4;
+  meta[i] = { pos: FACE_LETTERS[f], dir: FACE_LETTERS[f] };
+  invMap.set(FACE_LETTERS[f] + '|' + FACE_LETTERS[f], i);
+}
+
+// A rotation is a permutation of face letters (where each face's
+// centre moves to). FB axis: U->F->D->B->U about the R/L axis.
+// RL axis: U->L->D->R->U about the F/B axis.
+const ROTATIONS = [
+  null,
+  { U: 'F', F: 'D', D: 'B', B: 'U', R: 'R', L: 'L' },
+  { U: 'L', L: 'D', D: 'R', R: 'U', F: 'F', B: 'B' },
+];
+function rotateString(s, rho) {
+  if (!rho) return s;
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) {
+    const m = meta[i];
+    const newPos = [...m.pos].map((c) => rho[c]).sort().join('');
+    const target = invMap.get(newPos + '|' + rho[m.dir]);
+    out[target] = s[i];
+  }
+  return out.join('');
+}
+
+// Cubie composition: the state "a then b", matching applyMove's
+// convention (applyMove(q, m) composes q with the move's own state).
+function compose(a, b) {
+  const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
+  for (let i = 0; i < 8; i++) { cp[i] = a.cp[b.cp[i]]; co[i] = (a.co[b.cp[i]] + b.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { ep[i] = a.ep[b.ep[i]]; eo[i] = (a.eo[b.ep[i]] + b.eo[i]) % 2; }
+  return { cp, co, ep, eo };
+}
+const moveState = (m) => ({ cp: MCP[m], co: MCO[m], ep: MEP[m], eo: MEO[m] });
+function sameState(a, b) {
+  for (let i = 0; i < 8; i++) if (a.cp[i] !== b.cp[i] || a.co[i] !== b.co[i]) return false;
+  for (let i = 0; i < 12; i++) if (a.ep[i] !== b.ep[i] || a.eo[i] !== b.eo[i]) return false;
+  return true;
+}
+
+// For each rotation, build its cubie state R (from the rotated solved
+// string) and the move-conjugation map: conjugating a move by the
+// inverse rotation must give a single move; the map is found by
+// direct computation, not by hand.
+const SOLVED = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
+for (const rho of ROTATIONS) {
+  if (!rho) continue;
+  const R = fromFacelets(rotateString(SOLVED, rho));
+  const Rinv = invertCube(R);
+  rho.R = R;
+  rho.Rinv = Rinv;
+  rho.moveMap = new Array(18);
+  for (let m = 0; m < 18; m++) {
+    const conj = compose(compose(Rinv, moveState(m)), R);
+    let found = -1;
+    for (let n = 0; n < 18; n++) if (sameState(conj, moveState(n))) { found = n; break; }
+    if (found < 0) throw new Error('move conjugation failed for rotation');
+    rho.moveMap[m] = found;
+  }
+}
+
+// Build the 6 variants: 3 axes x (plain, inverted). A variant's cubie
+// is the conjugation R q R^-1 of the parsed cube — a legal state whose
+// U/D-axis two-phase problem is the original cube's problem about the
+// rotated axis. Unmap conjugates each solution move back.
+function buildVariants4(facelets) {
+  const q = fromFacelets(facelets);
+  const variants = [];
+  for (const rho of ROTATIONS) {
+    if (!rho) {
+      variants.push({ cubie: q, unmap: (seq) => seq });
+      variants.push({ cubie: invertCube(q), unmap: (seq) => invertSeq(seq) });
+      continue;
+    }
+    const conj = compose(compose(rho.R, q), rho.Rinv);
+    const mm = rho.moveMap;
+    const mapMoves = (seq) => seq.map((m) => mm[m]);
+    variants.push({ cubie: conj, unmap: (seq) => mapMoves(seq) });
+    variants.push({ cubie: invertCube(conj), unmap: (seq) => mapMoves(invertSeq(seq)) });
+  }
+  return variants;
+}
+
+// Persistent per-variant search: phase-1 enumeration progresses cap
+// by cap across calls, candidates are attempted at most once, and the
+// search reports exhaustion when every cap is enumerated and every
+// candidate tried. Slices of the shared pool therefore never redo
+// work, unlike a fresh improvement call.
+class VariantSearch {
+  constructor(cubie) {
+    this.cubie = cubie;
+    this.tw0 = twistCoord(cubie.co);
+    this.fl0 = flipCoord(cubie.eo);
+    this.sl0 = sliceCoord(cubie.ep);
+    this.h1 = Math.max(pruneST[this.sl0 * 2187 + this.tw0], pruneSF[this.sl0 * 2048 + this.fl0], pruneTF[this.tw0 * 2048 + this.fl0]);
+    this.d1max = Math.min(this.h1 + 8, 14);
+    this.cap = this.h1;
+    this.cands = new Map();
+    this.attempted = new Set();
+    this.queue = [];
+    this.best = null;
+    this.exhausted = false;
+  }
+  boundCap() { return this.best ? this.best.length - 1 : 21; }
+  enumerate(cap, budget) {
+    const { cubie, cands } = this;
+    const stack = [];
+    const dfs = (tw, fl, sl, depth, lastFace) => {
+      if (budget.left <= 0) return;
+      budget.left--;
+      const h = Math.max(pruneST[sl * 2187 + tw], pruneSF[sl * 2048 + fl], pruneTF[tw * 2048 + fl]);
+      if (h > depth) return;
+      if (h === 0) {
+        const d1 = stack.length;
+        let q = cubie;
+        for (const m of stack) q = applyMove(q, m);
+        const corn = cornCoord(q.cp), edge = edgeCoord(q.ep), sp = slicePermCoord(q.ep);
+        const key = (corn * 40320 + edge) * 24 + sp;
+        if (!cands.has(key)) {
+          const bv = backLookup(corn, edge, sp);
+          const h0 = Math.max(pruneCS[corn * 24 + sp], pruneES[edge * 24 + sp], bv >= 0 ? bv : 8);
+          const bound = d1 + h0 - (d1 > 0 ? 1 : 0);
+          if (bound <= this.boundCap()) cands.set(key, { bound, d1, stack: stack.slice(), corn, edge, sp, key });
+        }
+        if (depth === 0) return;
+      }
+      if (depth === 0) return;
+      for (let m = 0; m < 18; m++) {
+        const f = (m / 3) | 0;
+        if (f === lastFace) continue;
+        if (lastFace >= 0 && f === (lastFace + 3) % 6 && f < lastFace) continue;
+        stack.push(m);
+        dfs(T.twistMove[tw * 18 + m], T.flipMove[fl * 18 + m], T.sliceMove[sl * 18 + m], depth - 1, f);
+        stack.pop();
+        if (budget.left <= 0) return;
+      }
+    };
+    dfs(this.tw0, this.fl0, this.sl0, cap, -1);
+  }
+  // Spend from the shared budget object improving this variant.
+  // Returns true if the best solution improved during this call.
+  run(budget) {
+    let improved = false;
+    while (budget.left > 0 && !this.exhausted) {
+      if (this.queue.length === 0) {
+        if (this.cap > this.d1max) { this.exhausted = true; break; }
+        this.enumerate(this.cap, budget);
+        this.cap++;
+        const fresh = [...this.cands.values()].filter((c) => !this.attempted.has(c.key))
+          .sort((a, b) => a.bound - b.bound || a.d1 - b.d1);
+        for (const c of fresh) this.queue.push(c);
+        if (this.queue.length === 0 && this.cap > this.d1max) { this.exhausted = true; break; }
+        continue;
+      }
+      const c = this.queue.shift();
+      this.attempted.add(c.key);
+      if (this.best && c.bound >= this.best.length) continue;
+      const limit = (this.best ? this.best.length - 1 : 21) - c.d1 + (c.d1 > 0 ? 1 : 0);
+      if (limit < 0) continue;
+      const sub = { left: Math.min(1500000, budget.left) };
+      const before = budget.left;
+      const p2 = phase2From(c.corn, c.edge, c.sp, limit, sub);
+      budget.left -= Math.min(1500000, before) - sub.left;
+      if (p2) {
+        const merged = mergeSeq(c.stack, p2);
+        if (!this.best || merged.length < this.best.length) { this.best = merged; improved = true; }
+      }
+    }
+    return improved;
+  }
+}
+
+// Solve one cube against the set-shared pool {left}. cubesLeft counts
+// this cube plus the ones still unsolved after it. Improvement passes
+// alternate over the 6 variants in bounded slices so no single
+// variant's enumeration can starve the others.
+function solveCube9(facelets, setBudget, cubesLeft = 1) {
+  const variants = buildVariants4(facelets);
+  const share = Math.max(6000000, Math.min(60000000, Math.floor(setBudget.left / Math.max(1, cubesLeft))));
   const budget = { left: Math.min(share, setBudget.left) };
   const startLeft = budget.left;
-  // Guaranteed answer first (honest accounting: searchTarget mutates
-  // the budget object it is given).
-  let best = searchTarget(plain, 22, budget);
-  if (!best && budget.left > 1000000) best = searchTarget(plain, 25, budget);
+  let best = searchTarget(variants[0].cubie, 22, budget);
+  if (!best && budget.left > 1000000) best = searchTarget(variants[0].cubie, 25, budget);
   if (best) {
-    const half = budget.left >> 1;
-    const b1 = { left: half };
-    const r1 = improveVariant(plain, best, b1);
-    budget.left -= half - b1.left;
-    if (r1 && r1.length < best.length) best = r1;
-    const r2 = improveVariant(inv, null, budget);
-    if (r2) {
-      const u = invertSeq(r2);
-      if (u.length < best.length) best = u;
+    const searches = variants.map((v, i) => {
+      const vs = new VariantSearch(v.cubie);
+      if (i === 0) vs.best = best;
+      return vs;
+    });
+    let active = true;
+    while (budget.left > 0 && active) {
+      active = false;
+      for (let i = 0; i < variants.length && budget.left > 0; i++) {
+        const vs = searches[i];
+        if (vs.exhausted) continue;
+        active = true;
+        const slice = { left: Math.min(4000000, budget.left) };
+        const improved = vs.run(slice);
+        budget.left -= Math.min(4000000, budget.left) - slice.left;
+        if (improved && vs.best) {
+          const u = variants[i].unmap(vs.best);
+          if (u.length < best.length) best = u;
+        }
+      }
     }
   }
   setBudget.left -= startLeft - budget.left;
@@ -562,10 +737,10 @@ const ids = readdirSync(IN_DIR, { withFileTypes: true })
   .filter((d) => d.isDirectory())
   .map((d) => d.name)
   .sort();
-const setBudget = { left: 60000000 };
+const setBudget = { left: 200000000 };
 ids.forEach((id, i) => {
   const facelets = readFileSync(join(IN_DIR, id, "cube.txt"), "utf8").trim();
-  const sol = solveCube3(facelets, setBudget, ids.length - i);
+  const sol = solveCube9(facelets, setBudget, ids.length - i);
   mkdirSync(join(OUT_DIR, id), { recursive: true });
   writeFileSync(join(OUT_DIR, id, "solution.txt"), sol ? sol.map(moveName).join(" ") : "");
 });
